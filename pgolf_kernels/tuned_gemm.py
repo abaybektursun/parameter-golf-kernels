@@ -1,95 +1,45 @@
 """
-K1: Tuned GEMMs for exact Parameter Golf shapes.
+K2: GEMM tuning for Parameter Golf shapes.
 
-7 unique shapes, ~860 calls per training step.
-Primary abstraction: Triton with autotune.
-Upgrade path: CUTLASS 3.x for G3/G4 (hottest shapes).
+APPROACH: Profile first, optimize second.
 
-Shapes (per GPU, B*T=98304):
-  G1: (98304, 512) x (512, 512)    — Q proj, output proj (66/step)
-  G2: (98304, 512) x (512, 256)    — K proj, V proj (66/step)
-  G3: (98304, 512) x (512, 1536)   — MLP up (33/step) [HOTTEST]
-  G4: (98304, 1536) x (1536, 512)  — MLP down (33/step) [HOTTEST]
-  G5: (98304, 512) x (512, 1024)   — LM head (3/step)
-  G6: (512, 512) x (512, 512)      — Muon NS attn (330/step)
-  G7: (1536, 512) x (512, 1536)    — Muon NS MLP (330/step)
+torch.compile already dispatches to cuBLAS, which is excellent on H100
+for our large forward/backward shapes. Custom kernels are only worth it
+if profiling shows cuBLAS is below ~80% of H100 peak TFLOPS for a
+specific shape.
+
+Forward GEMM shapes (per GPU, B*T=98304, 11 layers):
+  (98304, 512) x (512, 512)    — Q proj, output proj (22 fwd, 44 bwd)
+  (98304, 512) x (512, 256)    — K proj, V proj (22 fwd, 44 bwd)
+  (98304, 512) x (512, 1536)   — MLP up (11 fwd, 22 bwd) [HOTTEST]
+  (98304, 1536) x (1536, 512)  — MLP down (11 fwd, 22 bwd) [HOTTEST]
+  (98304, 512) x (512, 1024)   — LM head (1 fwd, 2 bwd)
+  (98304, 128) x (128, 512)    — Bigram proj (1 fwd, 2 bwd)
+
+Muon NS shapes are SMALL and latency-bound — solved by batching (K1),
+not by kernel tuning.
+
+Tuning options (in order of effort):
+  1. torch.cuda.tunable_op — cuBLAS algorithm selector (zero code)
+  2. CUTLASS 3.x with Hopper TMA — for specific hot shapes
+  3. Triton — benchmark against cuBLAS per-shape (often loses for compute-bound)
 """
 
 import torch
-import triton
-import triton.language as tl
+from torch import Tensor
+
+# Shape registry: maps (M_range, K, N) to tuning status
+# Populated by bench/bench_gemm.py profiling runs
+TUNED_SHAPES: dict[tuple[int, int, int], str] = {}
 
 
-# Autotune configs for H100 SXM
-# TODO: profile on actual H100 to find optimal configs per shape
-def get_autotune_configs():
-    return [
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=8),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 256, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 32, "GROUP_M": 8}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 64, "GROUP_M": 8}, num_stages=3, num_warps=8),
-    ]
+def tuned_linear(input: Tensor, weight: Tensor) -> Tensor:
+    """
+    Drop-in replacement for F.linear that uses tuned GEMM if available.
 
-
-@triton.autotune(configs=get_autotune_configs(), key=["M", "N", "K"])
-@triton.jit
-def matmul_kernel(
-    a_ptr, b_ptr, c_ptr,
-    M, N, K,
-    stride_am, stride_ak,
-    stride_bk, stride_bn,
-    stride_cm, stride_cn,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    GROUP_M: tl.constexpr,
-):
-    """Triton GEMM kernel. Will be autotuned per shape on H100."""
-    pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
-    num_pid_in_group = GROUP_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
-
-    offs_am = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)) % M
-    offs_bn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)) % N
-    offs_k = tl.arange(0, BLOCK_K)
-
-    a_ptrs = a_ptr + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    b_ptrs = b_ptr + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-
-    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
-        accumulator = tl.dot(a, b, accumulator)
-        a_ptrs += BLOCK_K * stride_ak
-        b_ptrs += BLOCK_K * stride_bk
-
-    c = accumulator.to(tl.bfloat16)
-    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, c, mask=c_mask)
-
-
-def tuned_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Drop-in replacement for torch.mm, auto-selects tuned kernel by shape."""
-    assert a.shape[1] == b.shape[0], f"Shape mismatch: {a.shape} x {b.shape}"
-    M, K = a.shape
-    K, N = b.shape
-    c = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
-    matmul_kernel[grid](
-        a, b, c,
-        M, N, K,
-        a.stride(0), a.stride(1),
-        b.stride(0), b.stride(1),
-        c.stride(0), c.stride(1),
-    )
-    return c
+    Falls back to torch.mm (which torch.compile routes to cuBLAS).
+    Only replace with custom kernel if profiling proves cuBLAS is suboptimal.
+    """
+    # TODO: check TUNED_SHAPES registry, dispatch to custom kernel if tuned
+    # For now: pass through to PyTorch (cuBLAS via compile)
+    return torch.mm(input, weight.T) if input.dim() == 2 else torch.nn.functional.linear(input, weight)

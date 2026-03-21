@@ -2,298 +2,304 @@
 
 Custom H100-tuned kernel library for the [Parameter Golf](https://github.com/openai/parameter-golf) challenge.
 
-**Goal:** Maximize training steps in 600 seconds for an 11-layer, 512-dim transformer on 8×H100 SXM. Current baseline: ~7,100 steps at ~85ms/step. Target: ~9,200 steps at ~65ms/step (30% more training = ~0.01-0.02 BPB improvement).
+**Goal:** Maximize training steps in 600 seconds for the SOTA transformer (PR #315) on 8×H100 SXM. Current: ~7,050 steps at ~85ms/step. Target: ~8,500+ steps at ~70ms/step.
 
-## Architecture
+**Important:** The training code uses `torch.compile(fullgraph=True)`. This already fuses most elementwise ops and eliminates Python dispatch overhead. Our custom kernels must either (a) integrate via `torch.library.custom_op` to be compile-compatible, or (b) target operations OUTSIDE the compiled graph (optimizer, communication, data loading).
 
-The library provides drop-in replacements for the hot path of `train_gpt.py`. Every kernel is tuned for the EXACT tensor shapes and hardware configuration of the competition:
+## Target Architecture (PR #315, 1.1248 BPB)
 
-- **8×H100 SXM** (80GB HBM3, 900 GB/s NVLink)
-- **B×T = 98,304** per GPU (786K batch / 8 GPUs, seq_len=2048)
-- **Model: 512 dim, 8 heads, 4 KV heads, MLP 3×1536, 11 layers**
-- **BF16 training, FP32 EMA, Int6 QAT export**
+Actual shapes verified from code. Run config: `NUM_LAYERS=11`, all other shapes fixed.
 
-## Components
+- **11 layers** (set via env var; code defaults to 9)
+- 512 dim, 8 heads, 4 KV heads (GQA), head_dim=64
+- 3× MLP (hidden=1536), relu² activation
+- **U-Net skip**: 5 encoder layers, 6 decoder layers, 5 skip connections
+- **SmearGate**: applied ONCE after embedding (not per-layer)
+- **resid_mix**: applied at the START of each Block (before attention, not after)
+- **LN Scale**: RMSNorm output multiplied by `1/sqrt(layer_idx + 1)` — a scalar multiply
+- **XSA** on last 4 layers: projects out self-value component from attention output
+- **Partial RoPE**: rotary embeddings on first `rope_dims` dims only (16 of 64 at runtime)
+- **EMA** (β=0.997) every step in FP32 — replaces SWA
+- **Late QAT**: Int6 STE activated only when lr_scale < 0.1 (~last 4% of training)
+- Muon optimizer (5-step Newton-Schulz) + AdamW for 1D params
+- Flash Attention 3
+- Bigram hash (2048 buckets, 128-dim, with 128→512 projection)
+- Logit softcap 30.0, tied FP16 embeddings, zstd-22 compression
+- `torch.compile(fullgraph=True)` on model, eval, AND Newton-Schulz function
 
-Each component is independent — engineers can work in parallel.
+### Per-GPU Tensor Shapes (B×T = 98,304)
 
-| Component | Abstraction | Priority | Est. Savings |
-|-----------|-------------|----------|-------------|
-| [K1: Tuned GEMMs](#k1-tuned-gemms) | Triton (→ CUTLASS upgrade) | P0 | ~8ms/step |
-| [K2: Fused Muon NS](#k2-fused-muon-newton-schulz) | Triton | P0 | ~5ms/step |
-| [K3: Fused Elementwise](#k3-fused-elementwise-chains) | Triton | P1 | ~3ms/step |
-| [K4: Fused Loss](#k4-fused-cross-entropy) | Triton | P1 | ~1ms/step |
-| [K5: Training Loop](#k5-c-training-loop) | C++ / libtorch | P2 | ~4ms/step |
-| [K6: Comm Overlap](#k6-ddp-backward-overlap) | Python + NCCL | P2 | ~2ms/step |
-| [K7: FP8 Forward](#k7-fp8-forward-pass) | Triton + Transformer Engine | P3 (risky) | ~15ms/step |
-
-**Not custom (use existing):**
-- Flash Attention 3 — use Tri Dao's Hopper-optimized implementation as-is
-- NCCL — use as-is, just schedule overlap
-- Data loading — already <1ms, not worth optimizing
+With `TRAIN_BATCH_TOKENS=786432 / 8 GPUs = 98304 tokens/GPU`, `seq_len=2048` → 48 sequences × 2048 = (48, 2048, 512) reshaped to (98304, 512) for linear layers.
 
 ---
 
-## K1: Tuned GEMMs
+## Actual GEMM Inventory (verified from code)
 
-**Owner:** TBD | **Abstraction:** Triton (with optional CUTLASS 3.x upgrade path)
+### Forward Pass GEMMs (per layer, 11 layers)
 
-The model executes ~860 GEMMs per training step across only **7 unique shapes**. Generic cuBLAS handles any shape; we tune for exactly these.
+| Op | Input Shape | Weight Shape | Output Shape | Per Layer | Total Fwd |
+|----|------------|-------------|-------------|-----------|-----------|
+| Q proj (c_q) | (98304, 512) | (512, 512) | (98304, 512) | 1 | 11 |
+| K proj (c_k) | (98304, 512) | (256, 512).T | (98304, 256) | 1 | 11 |
+| V proj (c_v) | (98304, 512) | (256, 512).T | (98304, 256) | 1 | 11 |
+| Out proj | (98304, 512) | (512, 512) | (98304, 512) | 1 | 11 |
+| MLP up (fc) | (98304, 512) | (1536, 512).T | (98304, 1536) | 1 | 11 |
+| MLP down (proj) | (98304, 1536) | (512, 1536).T | (98304, 512) | 1 | 11 |
 
-### Shapes (per GPU, B×T=98304)
+Plus: LM head `F.linear(x, tok_emb.weight)` = (98304, 512) × (512, 1024) — 1 per step
+Plus: Bigram proj (98304, 128) × (128, 512) — 1 per step
 
-| ID | Shape (M, K) × (K, N) | Forward/step | Backward/step | Muon NS/step | Total/step |
-|----|----------------------|-------------|--------------|-------------|-----------|
-| G1 | (98304, 512) × (512, 512) | 22 | 44 | — | 66 |
-| G2 | (98304, 512) × (512, 256) | 22 | 44 | — | 66 |
-| G3 | **(98304, 512) × (512, 1536)** | 11 | 22 | — | 33 |
-| G4 | **(98304, 1536) × (1536, 512)** | 11 | 22 | — | 33 |
-| G5 | (98304, 512) × (512, 1024) | 1 | 2 | — | 3 |
-| G6 | (512, 512) × (512, 512) | — | — | 330 | 330 |
-| G7 | (1536, 512) × (512, 1536) | — | — | 330 | 330 |
+**Forward: 11×6 + 2 = 68 GEMMs**
+**Backward: 2 × 68 = 136 GEMMs** (dL/dInput + dL/dWeight per forward GEMM)
+**Total fwd+bwd: 204 GEMMs per step**
 
-**G3 and G4 are the hottest** — largest matrices, 33 calls each. G6/G7 are small but called 330 times (Muon NS).
+### Muon Newton-Schulz GEMMs
 
-### Implementation Plan
+Per layer, 6 weight matrices get Muon NS (all 2D params in blocks):
+- c_q.weight: (512, 512)
+- c_k.weight: (256, 512) — NOTE: NS transposes when rows < cols
+- c_v.weight: (256, 512)
+- proj.weight: (512, 512)
+- mlp.fc.weight: (1536, 512) — NS transposes to (512, 1536)
+- mlp.proj.weight: (512, 1536)
 
-1. Write Triton GEMM kernels with `tl.dot` for each shape
-2. Use `triton.autotune` with a grid of `BLOCK_M, BLOCK_N, BLOCK_K, num_stages, num_warps` configs tuned on H100
-3. Benchmark against `torch.mm` / cuBLAS for each shape
-4. If Triton is >5% slower than cuBLAS on G3/G4: implement CUTLASS 3.x versions using TMA + warp-group MMA
+11 layers × 6 = 66 matrices total. With 8 GPUs, each rank processes ~8 matrices.
+Per matrix: 3 GEMMs × 5 iterations = 15 GEMMs.
+**Per rank: ~8 × 15 = 120 Muon NS GEMMs** (small matrices, latency-bound).
 
-### Interface
+NS GEMM shapes (3 distinct classes):
+- (512, 512) class: Q, proj weights → NS GEMMs are (512,512)×(512,512)
+- (256, 512) class: K, V weights → NS operates on (256,512), GEMMs are (256,256) and (256,512)
+- (512, 1536) class: MLP weights → NS operates on (512,1536), GEMMs are (512,512) and (512,1536)
+
+### Other Operations NOT in GEMM count
+- Flash Attention 3: 11 forward + 11 backward = 22 calls
+- RMSNorm: ~24 calls (2 per layer + embedding + final)
+- XSA: 4 layers × (normalize + dot + subtract) — elementwise
+- SmearGate: 1 call (at embedding)
+- BigramHash: 1 hash + 1 embedding lookup
+- Grad clipping: 1 global norm reduction + conditional scale
+- U-Net skip: 5 weighted adds in decoder
+- EMA update: 1 full pass over all params in FP32
+- Muon momentum + WD: elementwise per 2D param
+- Wallclock sync: 1 all-reduce scalar per step
+- Muon gradient all-reduce: `dist.all_reduce(updates_flat)` — separate from DDP
+
+---
+
+## Components (Corrected)
+
+| Component | Abstraction | Priority | Why | Est. Savings |
+|-----------|-------------|----------|-----|-------------|
+| [K1: Batched Muon NS](#k1-batched-muon-newton-schulz) | Triton / torch.compile | **P0** | 120 tiny latency-bound GEMMs → few large ones | ~5ms/step |
+| [K2: Profiled GEMM Tuning](#k2-profiled-gemm-tuning) | cuBLAS tuning / CUTLASS | **P0** | Only pursue if profiling shows cuBLAS suboptimal | ~3-5ms/step |
+| [K3: Fused Cross-Entropy](#k3-fused-cross-entropy-with-backward) | Triton + custom_op | **P1** | Eliminates 300MB intermediate, needs backward | ~1-2ms/step |
+| [K4: FP8 Forward Pass](#k4-fp8-forward-pass) | Transformer Engine | **P1** | 2× TFLOPS on H100 — highest ceiling | ~10-15ms/step |
+| [K5: Muon Comm Overlap](#k5-muon-communication-overlap) | NCCL scheduling | **P2** | Muon has its own all-reduce separate from DDP | ~1-2ms/step |
+| [K6: Profile-Driven Fusion](#k6-profile-driven-fusion) | Triton + custom_op | **P2** | Only if torch.compile misses fusions | ~1-3ms/step |
+
+**DROPPED from original plan:**
+- ~~K3 Fused Elementwise~~ → `torch.compile(fullgraph=True)` already does this
+- ~~K5 C++ Training Loop~~ → torch.compile eliminates Python dispatch; saves <0.5ms
+- ~~K6 DDP Overlap~~ → gradient buffer is only ~55MB BF16, already hidden behind backward
+
+---
+
+## K1: Batched Muon Newton-Schulz
+
+**Priority: P0** | **Owner:** TBD
+
+This is the single biggest optimization opportunity.
+
+### The Problem
+Muon NS runs 5-step Newton-Schulz on each 2D weight matrix independently. Per rank, that's ~8 matrices × 15 GEMMs = 120 kernel launches on SMALL matrices (512×512 or smaller). These are **latency-bound** — the GPU is barely utilized. Kernel launch overhead alone is ~5-10μs each = ~1ms total, and the actual compute per GEMM is <1μs at peak throughput.
+
+### The Solution: Batch by Shape
+Group all same-shaped weight matrices and run them as a single batched GEMM:
 
 ```python
-from pgolf_kernels import tuned_mm
+# Instead of:
+for W in [c_q_0, c_q_1, ..., c_q_10, proj_0, proj_1, ..., proj_10]:  # 22 matrices
+    X = newton_schulz(W.grad)  # 15 tiny GEMMs each = 330 kernel launches
 
-# Drop-in replacement for torch.mm / F.linear
-out = tuned_mm(input, weight)  # auto-selects kernel by shape
+# Do:
+# Stack all (512,512) grads into one (22, 512, 512) tensor
+batched_grads = torch.stack([W.grad for W in group_512x512])
+batched_result = batched_newton_schulz(batched_grads)  # 15 batched GEMMs = 15 launches
 ```
 
+With `torch.bmm`, the (22, 512, 512) batched GEMM actually utilizes the GPU properly.
+
+### Shapes to Batch
+
+| Group | Matrix Shape | Count (11 layers) | Batched Shape |
+|-------|-------------|-------------------|---------------|
+| A | (512, 512) | 22 (c_q + proj) | (22, 512, 512) |
+| B | (256, 512) | 22 (c_k + c_v) | (22, 256, 512) |
+| C | (512, 1536) | 22 (mlp.fc + mlp.proj) | (22, 512, 1536) |
+
+With DDP (8 GPUs), each rank handles ~1/8 of these. So per rank: ~3 matrices per group.
+
+### NOTE: torch.compile already compiles the NS function
+`zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5)` — the compiler already fuses elementwise ops within the loop. But it still launches separate GEMMs per matrix. Batching is orthogonal to and stacks with compile.
+
 ### Success Metric
-Each kernel must be **≥cuBLAS speed** on H100 SXM for the exact shape. Target: 5-15% faster than cuBLAS on G3/G4.
+120 kernel launches → ~15-20. Target: ~5ms saved per step.
 
 ---
 
-## K2: Fused Muon Newton-Schulz
+## K2: Profiled GEMM Tuning
 
-**Owner:** TBD | **Abstraction:** Triton
+**Priority: P0** | **Owner:** TBD
 
-Muon's optimizer step runs a 5-iteration Newton-Schulz loop per 2D parameter matrix. Currently this is 15 separate kernel launches per parameter (3 GEMMs × 5 iterations), totaling ~330 launches per step. The launch overhead alone is ~3-5ms.
+### Approach: Profile First, Optimize Second
 
-### Current Code (from train_gpt.py)
+**Do NOT write custom GEMM kernels blindly.** torch.compile dispatches to cuBLAS, which is already excellent on H100 for our large shapes. The plan:
+
+1. **Profile the compiled training step** with `torch.profiler` or Nsight Compute
+2. Identify which specific GEMM shapes are below 80% of H100 peak TFLOPS
+3. Only for those shapes: try `torch.cuda.tunable_op` (cuBLAS algorithm selector) first
+4. If still slow: write CUTLASS 3.x kernels with Hopper TMA for those specific shapes
+5. If Triton is attempted: benchmark against cuBLAS per-shape on H100 (Triton often loses for compute-bound GEMMs)
+
+### Known Concern: Small Muon GEMMs
+The NS GEMMs (512×512, 256×256) are too small for Tensor Core utilization. These are better solved by batching (K1), not by kernel tuning.
+
+### Benchmark Harness
+```bash
+python bench/profile_step.py  # Full step profile with torch.profiler
+python bench/bench_gemm.py    # Per-shape cuBLAS vs Triton comparison
+```
+
+---
+
+## K3: Fused Cross-Entropy with Backward
+
+**Priority: P1** | **Owner:** TBD
+
+The cross-entropy computation materializes the full (98304, 1024) logit tensor after softcap. A fused kernel computes forward + backward in one pass per row.
+
+**Critical: Must implement backward pass** (the original plan only had forward).
+**Critical: Must register via `torch.library.custom_op`** for `torch.compile` compatibility.
+
 ```python
-def zeropower_via_newtonschulz5(G, steps=10, eps=1e-7):
-    a, b, c = (3.4445, -4.7750, 2.0315)
-    X = G.bfloat16()
-    X /= X.norm() + eps
-    if transposed: X = X.T
-    for _ in range(steps):
-        A = X @ X.T
-        B = b * A + c * A @ A
-        X = a * X + B @ X
-    return X.T if transposed else X
+@torch.library.custom_op("pgolf::fused_ce_softcap", mutates_args=())
+def fused_ce_softcap(logits: Tensor, targets: Tensor, softcap: float) -> Tensor:
+    ...
+
+@fused_ce_softcap.register_autograd
+def fused_ce_softcap_backward(ctx, grad_output):
+    ...
 ```
 
-### Optimization Strategy
-
-Fuse the entire 5-step loop into a **single persistent Triton kernel** that:
-1. Loads G into shared memory once
-2. Runs all 5 iterations keeping intermediates in SRAM
-3. Writes the final result once
-
-For the 512×512 attention matrices, the entire matrix fits in H100 shared memory (512×512×2 = 512KB, H100 has 228KB shared per SM — need 3 SMs or tiled approach). For 1536×512 MLP matrices, use tiled persistent kernel.
-
-### Interface
-```python
-from pgolf_kernels import fused_muon_ns
-
-# Replaces zeropower_via_newtonschulz5
-orthogonalized = fused_muon_ns(gradient, steps=5)
-```
+V=1024 fits entirely in registers (1024 × 4 bytes = 4KB). Forward: load row → softcap → online softmax → loss. Backward: load row → softcap → softmax → subtract one-hot → scale.
 
 ### Success Metric
-330 kernel launches → ~22 launches (one per unique parameter matrix). Target: 5ms → <1ms.
+Eliminate ~300MB intermediate tensor. Target: ~1-2ms saved + memory pressure reduction.
 
 ---
 
-## K3: Fused Elementwise Chains
+## K4: FP8 Forward Pass
 
-**Owner:** TBD | **Abstraction:** Triton
+**Priority: P1 (experimental)** | **Owner:** TBD
 
-The forward/backward pass launches ~50 tiny elementwise kernels per step. Each one is memory-bandwidth-bound — the actual compute is trivial, but each launch reads/writes the full (98304, 512) activation tensor from HBM. Fusing N consecutive elementwise ops into 1 kernel gives ~N× reduction in HBM traffic.
-
-### Fusion Groups
-
-**Group A: Pre-Attention (per layer)**
-Fuse into 1 kernel: RMSNorm → LN Scale (1/√(l+1)) → Q/K RMSNorm → Q gain → Partial RoPE (16 dims)
-
-**Group B: Post-Attention (per layer, last 4 layers)**
-Fuse into 1 kernel: XSA projection → residual add → attn_scale → resid_mix(x, x0)
-
-**Group C: Post-MLP (per layer)**
-Fuse into 1 kernel: relu² → residual add → mlp_scale → SmearGate
-
-**Group D: Loss**
-Fuse into 1 kernel: logit softcap(30.0) → cross-entropy forward → backward
-
-### Interface
-```python
-from pgolf_kernels import fused_pre_attn, fused_post_attn, fused_post_mlp
-
-x_normed, q_normed, k_normed = fused_pre_attn(x, x0, layer_idx, rope_cos, rope_sin, q_gain, ...)
-x = fused_post_attn(x, attn_out, v, attn_scale, resid_mix, use_xsa=True)
-x = fused_post_mlp(x, mlp_out, mlp_scale, smear_gate, x_prev)
-```
-
-### Success Metric
-~50 elementwise kernel launches → ~15. Target: 3ms saved.
-
----
-
-## K4: Fused Cross-Entropy
-
-**Owner:** TBD | **Abstraction:** Triton
-
-Standard PyTorch cross-entropy materializes the full (98304, 1024) logit tensor, applies softmax, computes log-probs, indexes. A fused kernel computes the loss in a single pass without materializing the softmax output:
-
-1. Load logit row (1024 elements — fits in registers)
-2. Apply softcap: `30 * tanh(x/30)`
-3. Online softmax (numerically stable, single pass)
-4. Index correct class, compute -log(p)
-5. Write scalar loss
-
-### Interface
-```python
-from pgolf_kernels import fused_cross_entropy_with_softcap
-
-loss = fused_cross_entropy_with_softcap(logits, targets, softcap=30.0)
-```
-
-### Success Metric
-Eliminate ~300MB of intermediate tensor allocation. Target: ~1ms saved + reduced memory pressure.
-
----
-
-## K5: C++ Training Loop
-
-**Owner:** TBD | **Abstraction:** C++ with libtorch / custom dispatcher
-
-The Python training loop adds ~5ms/step of overhead from:
-- Python interpreter dispatch
-- PyTorch operator dispatch
-- Autograd graph construction
-- DDP hook callbacks
-- Logging/bookkeeping
-
-Replace the inner training loop (forward → backward → optimizer → EMA) with a compiled C++ function that calls our custom kernels directly via `torch::autograd` or raw CUDA streams.
-
-### Approach
-- Write as a `torch.utils.cpp_extension` that exposes a single `train_step()` function
-- Internally dispatches all kernels on pre-allocated CUDA streams
-- Returns only the scalar loss to Python for logging
-- Keep the outer loop (data loading, wallclock check, SWA/export) in Python
-
-### Interface
-```python
-from pgolf_kernels import CompiledTrainStep
-
-step = CompiledTrainStep(model, optimizer_config)
-loss = step(input_ids)  # entire forward+backward+optimizer in C++
-```
-
-### Success Metric
-Python overhead: 5ms → <0.5ms. Target: ~4ms saved.
-
----
-
-## K6: DDP Backward Overlap
-
-**Owner:** TBD | **Abstraction:** Python + NCCL hooks
-
-PyTorch DDP already overlaps gradient all-reduce with backward computation via bucketed communication. But the default bucketing isn't optimal for our specific model:
-
-- 26.8M params total, ~107MB gradient buffer (FP32)
-- 11 layers with known parameter sizes
-- NVLink 900 GB/s can move the entire buffer in <0.2ms
-
-### Optimization
-1. Profile the default DDP bucket boundaries
-2. Re-configure bucket sizes to align with layer boundaries (each layer's gradients are ready simultaneously)
-3. Ensure the backward of layer N triggers the all-reduce of layer N+1's gradients immediately
-4. Consider: gradient compression (FP16 all-reduce instead of FP32) if it doesn't hurt convergence
-
-### Interface
-Transparent — just configure DDP differently. No API change.
-
-### Success Metric
-Overlap ratio: measure how much communication is hidden behind computation. Target: ~2ms saved.
-
----
-
-## K7: FP8 Forward Pass (Experimental)
-
-**Owner:** TBD | **Abstraction:** Triton + Transformer Engine
-
-H100 Tensor Cores do **1,979 TFLOPS in FP8** vs **990 TFLOPS in BF16** — a 2× speedup on GEMMs. If the forward pass can run in FP8 (with BF16 backward for gradient precision), we could nearly halve the forward GEMM time.
+H100 does 1,979 TFLOPS in FP8 vs 990 in BF16. If the forward pass GEMMs can run in FP8 with BF16 backward, forward GEMM time roughly halves.
 
 ### Risk
-FP8 training for language models is still evolving. The dynamic range of FP8 (E4M3: ±448, E5M2: ±57344) may not be sufficient for all activation ranges, especially with relu² which squares values. Quality impact is unknown for this specific architecture.
+- FP8 E4M3 has range ±448 — may not handle relu² outputs well (squares can be large)
+- Per-tensor dynamic scaling (amax tracking) adds overhead
+- Quality impact unknown for this specific architecture
+- Late QAT already does Int6 fake-quant — interaction with FP8 training unclear
 
 ### Approach
-1. Use NVIDIA Transformer Engine's FP8 recipe as starting point
-2. Measure BPB impact on a single training run
-3. If quality holds: implement FP8 GEMMs for forward pass only (backward stays BF16)
-4. May need per-tensor dynamic scaling (amax tracking)
+1. Use NVIDIA Transformer Engine's FP8 recipe
+2. Single training run comparison: FP8 forward + BF16 backward vs pure BF16
+3. Measure BPB impact. Only proceed if delta < 0.002.
 
-### Interface
-```python
-from pgolf_kernels import fp8_linear
-
-# Drop-in replacement for nn.Linear forward
-out = fp8_linear(input, weight, scale_input, scale_weight)
-```
-
-### Success Metric
-Forward GEMMs: ~18ms → ~10ms. But ONLY if BPB impact is <0.002.
+### Potential
+Forward GEMMs: ~15ms → ~8ms. Biggest single opportunity if quality holds.
 
 ---
 
-## Benchmarking
+## K5: Muon Communication Overlap
 
-Every kernel must be benchmarked against the PyTorch/cuBLAS baseline on **H100 SXM** with the exact tensor shapes from training. We use a shared benchmarking harness:
+**Priority: P2** | **Owner:** TBD
+
+Muon does its own `dist.all_reduce(updates_flat, op=dist.ReduceOp.SUM)` separate from DDP's gradient sync. This is a synchronization point that could potentially overlap with other computation.
+
+The Muon update flow:
+1. Collect all 2D gradients
+2. Flatten into one tensor
+3. All-reduce across GPUs
+4. Run Newton-Schulz per-matrix
+5. Apply momentum + weight decay
+
+Step 3 (all-reduce) could overlap with step 4 (NS computation) if pipelined by matrix group.
+
+---
+
+## K6: Profile-Driven Elementwise Fusion
+
+**Priority: P2** | **Owner:** TBD
+
+`torch.compile(fullgraph=True)` already fuses most elementwise chains via Inductor. This component only activates if profiling (K2) reveals that Inductor-generated kernels are suboptimal.
+
+**Likely candidates for manual fusion (if needed):**
+- XSA (normalize + dot product + subtract) — may not fuse well due to reduction ops
+- BigramHash (integer hash + embedding lookup + projection) — mixed integer/float ops may confuse Inductor
+- EMA update (FP32 multiply-add over all params) — runs outside the compiled graph
+
+**Approach:** Profile first. If a specific fused op from Inductor is >2× slower than theoretical, write a Triton replacement registered via `torch.library.custom_op`.
+
+---
+
+## Profiling (Do This First)
+
+Before implementing any kernel, profile the actual compiled training step:
 
 ```bash
-# Benchmark all kernels
-python bench/run_all.py --device h100
+# Full step profile
+python bench/profile_step.py --script path/to/train_gpt.py --num_steps 10
 
-# Benchmark single kernel
-python bench/bench_gemm.py --shape 98304,512,1536
-
-# End-to-end step time comparison
-python bench/bench_step.py --baseline train_gpt.py --custom pgolf_step.py
+# Output: per-kernel timing breakdown, memory allocation trace, GPU utilization
 ```
 
-## Integration
+This tells us WHERE time actually goes with torch.compile active, instead of guessing.
 
-The kernels integrate into the existing `train_gpt.py` via monkey-patching or drop-in replacement:
+---
 
-```python
-# At the top of train_gpt.py:
-try:
-    import pgolf_kernels
-    pgolf_kernels.patch_model(model)      # replaces nn.Linear forward/backward
-    pgolf_kernels.patch_optimizer(optim)  # replaces Muon NS
-    pgolf_kernels.patch_loss(loss_fn)     # replaces cross-entropy
-except ImportError:
-    pass  # fallback to standard PyTorch
+## Correct Operation Sequence (Block.forward)
+
+Verified from PR #315 code:
+
 ```
+1. resid_mix: x = mix[0] * x + mix[1] * x0           ← FIRST (not after attention)
+2. attn_norm: RMSNorm(x) * ln_scale_factor            ← LN Scale is a scalar multiply
+3. Q,K,V projections: 3 GEMMs
+4. Q,K RMSNorm
+5. Partial RoPE (first rope_dims of head_dim)
+6. Q gain scaling
+7. Flash Attention 3
+8. XSA (last 4 layers only): project out self-value
+9. Output projection: 1 GEMM
+10. Residual: x = x + attn_scale * attn_out
+11. mlp_norm: RMSNorm(x) * ln_scale_factor
+12. MLP up: 1 GEMM
+13. relu²: relu(x).square()
+14. MLP down: 1 GEMM
+15. Residual: x = x + mlp_scale * mlp_out
+```
+
+SmearGate: applied ONCE at embedding level, not per-layer.
+U-Net skip: weighted add happens between encoder/decoder phases.
+
+---
 
 ## Dependencies
 
-- PyTorch >= 2.4
+- PyTorch >= 2.4 (for torch.compile fullgraph + custom_op)
 - Triton >= 3.0
 - CUDA >= 12.4
 - Flash Attention 3 (flash-attn package)
-- CUTLASS 3.x (optional, for K1 upgrade path)
-- NCCL (bundled with PyTorch)
+- CUTLASS 3.x (optional, for K2 upgrade path)
+- NVIDIA Transformer Engine (optional, for K4 FP8)
