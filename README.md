@@ -14,6 +14,10 @@ Custom H100-tuned kernel library for the [Parameter Golf](https://github.com/ope
 
 **Implication:** We can be as aggressive as we want with compile-time optimization. The only thing that matters is wall-clock time inside the training loop.
 
+## Key Metric
+
+**Each 1ms/step saved = ~0.006 BPB** (from PR #375 analysis). At 85ms/step with 786K tokens/step, the model sees ~5.5B tokens in 600s. Faster steps = more tokens = better BPB.
+
 ## Critical Architectural Constraints
 
 1. **`torch.compile(model, fullgraph=True)`** — The entire forward+backward is compiled. Custom kernels MUST use **`torch.library.triton_op`** (NOT `custom_op` — custom_op makes kernels opaque to Inductor, preventing fusion). `triton_op` lets Inductor trace the Triton AST for macro-kernel fusion.
@@ -33,7 +37,7 @@ Verified from PR #315's actual `train_gpt.py`. Run config: `NUM_LAYERS=11`.
 - **XSA** on last 4 layers: projects out self-value from attention output
 - **Partial RoPE**: rotary on first 16 of 64 head dims
 - **EMA** (β=0.997) every step in FP32
-- **Late QAT**: Int6 STE only when lr_scale < 0.1
+- **Late QAT**: Int6 STE only when lr_scale < 0.1 — **⚠ BROKEN: torch.compile constant-folds the class boolean, QAT never activates (see below)**
 - Muon optimizer (5-step Newton-Schulz) + AdamW for 1D params
 - Flash Attention 3, Bigram hash (2048 × 128 → 512 projection)
 - Logit softcap 30.0, tied FP16 embeddings, zstd-22
@@ -69,32 +73,34 @@ Note: Backward GEMMs stay at ~24ms (cuBLAS, no custom kernel wins). The 6ms gap 
 
 ---
 
-## Components (Final Priority Order)
+## Challenge-Specific Findings
 
-### P0 — K4: FP8 Forward Pass (~11ms savings, requires ~0.002 BPB quality tradeoff)
+### Late QAT Is Broken in PR #315
 
-**THE SINGLE BIGGEST WIN.** H100 does 1,979 TFLOPS in FP8 vs 990 in BF16 — forward GEMMs nearly halve.
+`CastedLinear._qat_enabled` is a class-level boolean. `torch.compile` constant-folds it at first trace. When the training loop later sets `_qat_enabled = True`, the compiled graph ignores the change entirely — **Late QAT never actually activates.** A reviewer (`@152334H`) proved this by inserting `assert False` in the QAT branch; it never fires.
 
-**Measured on H100 NVL:** 1.28-1.57× speedup, ~11ms net savings after cast overhead. However, FP8 E4M3 introduces 3.7% mean relative error per GEMM — intrinsic to 3 mantissa bits, no scaling strategy fixes it. **This is NOT lossless.** Viable only if ~0.002 BPB degradation is acceptable.
+**Impact:** Fixing this (e.g., `torch._dynamo.mark_dynamic` or forced recompile) would give a real BPB improvement for free. Every submission claiming Late QAT on a `torch.compile`d model is likely broken the same way.
 
-**Key insight from research:** FP8 training is viable for sub-100M models with <0.002 BPB degradation. The relu² dynamic range concern is solved by **static μnit Scaling** (arXiv:2502.05967) — no dynamic per-tensor scaling needed.
+### Post-Training Is Untimed and Underexploited
 
-**Implementation pattern (from modded-nanogpt CastedLinearT):**
-```python
-# Static pre-scaling before FP8 cast — avoids ±448 overflow from relu²
-x_scaled = x / x_s                          # pre-divide by static scale
-x_fp8 = x_scaled.to(torch.float8_e4m3fn)   # cast to FP8
-out = torch._scaled_mm(x_fp8, w_fp8, scale_a=x_s, scale_b=w_s)  # Tensor Core FP8 GEMM
-```
+The eval/post-training budget is separate from the 600s training clock:
+- **TTT (Test-Time Training):** PR #338 does 3 epochs of SGD on the validation stream after training. +0.002 BPB, takes ~47s, completely free.
+- **GPTQ-lite:** Per-layer optimal clip ratio search during quantization. Zero training cost, free quality gain (PR #379).
+- **Sliding eval stride:** Current stride=64. Smaller stride = more context per token. Eval has its own 10-minute budget.
 
-- Forward: FP8 via `torch._scaled_mm` with static scales
-- Backward: stays BF16 for gradient precision
-- Fuse relu² into a Triton kernel that processes in higher precision within SRAM
-- Fully orthogonal to Late QAT (QAT replaces FP8 scaling only in final 4% of steps)
+### 16MB Budget Has ~400KB Slack
 
-**Paper: arXiv:2502.05967 (μnit Scaling)**
+PR #315 uses 15.6MB. Unused space could fund larger BigramHash vocab, shared value embeddings (PR #374), or higher precision for sensitive layers.
 
-### P0 — K1: Parameter Banking + Batched Polar Express (~8ms savings)
+### int4 Is Unexplored
+
+Nobody has tried int4 for the main weight matrices. int4 packs ~32M params in 16MB vs ~21M at int6 — potentially 12-14 layers instead of 11. Requires the QAT bug to be fixed first.
+
+---
+
+## Components (Priority Order — Challenge-Specific Leverage First)
+
+### P0 — K1: Parameter Banking + Batched Polar Express (~3-8ms savings)
 
 **Two changes, inseparable:**
 
@@ -127,11 +133,9 @@ for bank in [q_bank, kv_bank, mlp_bank]:
 
 **Papers: arXiv:2505.16932 (Polar Express), arXiv:2511.07464 (Parallel Muon)**
 
-### P1 — FA3 Tile Autotuning
+### P0 — K5: Parallel Muon (Async Communication) (~additional savings on top of K1)
 
-Default FA3 tile sizes are suboptimal for seq_len=2048. Using `ct_experimental.autotune_launch` with 64×64 tiles gives ~45% latency reduction in the attention mechanism. Verified from the modded-nanogpt community. The autotuning search itself runs before training — untimed, so we can search exhaustively.
-
-### P1 — K5: Parallel Muon (Async Communication) (~4-5ms savings)
+**Depends on Parameter Banking.** With banking done, each GPU processes ~8 matrices as a single batched op (~0.2ms), plus async all_gather. Pushes optimizer to sub-0.5ms.
 
 **Scatter-Compute-Gather paradigm** (arXiv:2511.07464):
 
@@ -151,9 +155,28 @@ Fuse logit softcap + cross-entropy forward + backward into single Triton kernel.
 
 Eliminates ~200MB intermediate tensor write to HBM.
 
+### P1 — FA3 Tile Autotuning
+
+Default FA3 tile sizes are suboptimal for seq_len=2048. Using `ct_experimental.autotune_launch` with 64×64 tiles gives ~45% latency reduction in the attention mechanism. Autotuning runs before training — untimed.
+
+### P2 — K4: FP8 Forward Pass (~11ms savings, requires ~0.002 BPB quality tradeoff)
+
+H100 does 1,979 TFLOPS in FP8 vs 990 in BF16 — forward GEMMs nearly halve. However, **this is a generic optimization, not challenge-specific**, and it's lossy (3.7% mean relative error per GEMM, intrinsic to E4M3's 3 mantissa bits). Pursue only after P0/P1 are done and quality tradeoff is accepted. See `fp8_linear.py` for full measured data.
+
 ### ~~P2 — K2: TMA GEMM Tuning~~ — CLOSED, NO SAVINGS
 
 Exhaustively tested on H100 NVL. cuBLAS is already optimal for all shapes at dim=512. See [GEMM-CONCLUSION.md](docs/GEMM-CONCLUSION.md) for full results. The only way to improve GEMM efficiency is to increase model dim (768+ gives 10-13% better utilization).
+
+---
+
+## Recommendations to Architecture Team
+
+1. **Fix Late QAT torch.compile bug** — free BPB, highest priority
+2. **Evaluate dim=768** — 10-13% better GEMM utilization = ~4ms/step free ([GEMM-CONCLUSION.md](docs/GEMM-CONCLUSION.md))
+3. **TTT post-training** — +0.002 BPB, untimed (PR #338)
+4. **int4 quantization** — ~32M params in 16MB vs ~21M at int6
+5. **GPTQ-lite clip search** — free quality at quantization time (PR #379)
+6. **Use 16MB budget slack** — 400KB unused, could fund larger BigramHash or value embeddings
 
 ---
 
