@@ -1,29 +1,67 @@
-"""
-P0 — Polar Express: Minimax-Optimal Batched Orthogonalization
+"""Polar Express: Minimax-optimal batched orthogonalization (arXiv:2505.16932).
 
 Replaces the standard quintic Newton-Schulz iteration in Muon optimizer.
-Standard NS has poor initial convergence when the starting matrix is far
-from orthogonal. Polar Express (arXiv:2505.16932) solves a minimax
-optimization at each iteration, guaranteeing worst-case optimal convergence.
-
-Key properties:
-  - Same structure as NS (matrix-matrix multiplies only, no SVD)
-  - Minimax-optimized polynomial coefficients (not the fixed a,b,c = 3.4445, -4.7750, 2.0315)
-  - Dynamically adapted polynomial for each iteration step
-  - Numerically stable in BF16 (critical for memory bandwidth constraints)
-  - Converges in fewer effective iterations than standard NS
-
-Implementation: Fused Triton kernel over batched Parameter Banks.
-Instead of 120 sequential tiny GEMMs, runs 3 batched calls (one per shape group):
-
-    for bank in [q_bank, kv_bank, mlp_bank]:
-        update = batched_polar_express(bank.grad, steps=5)
-
-The batched GEMMs (e.g., (11, 512, 512) via torch.bmm) actually utilize
-the GPU — individual (512, 512) matmuls use <1% of H100 capacity.
-
-Paper: arXiv:2505.16932 (The Polar Express: Optimal Matrix Sign Methods)
-
-Owner: TBD
-Est. savings: Part of the ~8ms optimizer savings (combined with Parameter Banking)
+Same structure (matrix-matrix multiplies only), but per-iteration minimax-optimal
+coefficients guarantee worst-case optimal convergence in BF16.
 """
+import torch
+
+# Pre-computed minimax-optimal coefficients for l=1e-3, u=1, T=5.
+# From arXiv:2505.16932 Table (equation 17).
+# BF16 safety factor applied: a/1.01, b/1.01^3, c/1.01^5.
+_S1 = 1.01
+_S3 = 1.01 ** 3   # 1.030301
+_S5 = 1.01 ** 5   # 1.0510100501
+
+POLAR_COEFFS: tuple[tuple[float, float, float], ...] = (
+    (8.20516 / _S1, -22.90193 / _S3, 16.46072 / _S5),
+    (4.06692 / _S1,  -2.86128 / _S3,  0.51838 / _S5),
+    (3.91349 / _S1,  -2.82425 / _S3,  0.52485 / _S5),
+    (3.30601 / _S1,  -2.43023 / _S3,  0.48695 / _S5),
+    (2.30402 / _S1,  -1.64272 / _S3,  0.40091 / _S5),
+)
+
+
+def polar_express(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Batched minimax-optimal orthogonalization.
+
+    Computes an approximation to the polar factor of each matrix in G.
+    Equivalent to zeropower_via_newtonschulz5 but with better convergence.
+
+    Args:
+        G: (B, M, N) or (M, N) gradient tensor.
+        steps: Number of iterations (1-5).
+
+    Returns:
+        X: Same shape as G. Approximation to U of the polar decomposition G = U @ H.
+    """
+    assert 1 <= steps <= len(POLAR_COEFFS)
+
+    was_2d = G.ndim == 2
+    if was_2d:
+        G = G.unsqueeze(0)
+
+    X = G.bfloat16()
+
+    # Ensure the smaller dimension is rows (fewer matmul FLOPs for A = X @ X.mT)
+    transposed = X.size(-2) > X.size(-1)
+    if transposed:
+        X = X.mT
+
+    # Normalize each matrix to spectral norm <= 1
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+
+    # Minimax-optimal iterations
+    for i in range(steps):
+        a, b, c = POLAR_COEFFS[i]
+        A = X @ X.mT
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
+
+    if transposed:
+        X = X.mT
+
+    if was_2d:
+        X = X.squeeze(0)
+
+    return X

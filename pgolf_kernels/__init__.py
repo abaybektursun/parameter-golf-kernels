@@ -15,4 +15,8 @@ Components (priority order):
 Critical: All Triton kernels must use torch.library.triton_op for torch.compile compatibility.
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
+
+from pgolf_kernels.parameter_bank import create_banks
+from pgolf_kernels.polar_express import polar_express
+from pgolf_kernels.banked_muon import banked_muon_step, create_muon_state

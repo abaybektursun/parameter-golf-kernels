@@ -1,31 +1,39 @@
-"""
-P0 — Parameter Banking: Contiguous 3D Weight Banks
+"""Parameter Banking: contiguous 3D weight banks for batched optimizer.
 
 Instead of N separate nn.Linear layers with independent weight tensors,
-store all same-shaped weights as a single contiguous 3D parameter:
+store all same-shaped weights as a single contiguous 3D parameter.
+The optimizer receives pre-batched tensors — zero stack/unstack overhead.
 
-    OLD: [layer.c_q.weight for layer in blocks]  # 11 separate (512, 512) tensors
-    NEW: q_bank = nn.Parameter(zeros(11, 512, 512))  # one contiguous tensor
-
-Why this matters:
-  - Muon optimizer receives pre-batched tensors — zero stack/unstack overhead
-  - torch.bmm on the batched bank is compute-bound (vs latency-bound per-matrix)
-  - Eliminates ~120 kernel launches per rank in the optimizer step
-  - Memory layout is contiguous — optimal for GPU cache lines
-
-CRITICAL: torch.stack() in the optimizer loop negates ALL batching gains.
-The model architecture must natively use 3D banks.
-
-Shape groups (11 layers):
-  q_bank:    (11, 512, 512)   — Q projections
-  kv_bank:   (22, 256, 512)   — K + V projections (interleaved or separate)
-  out_bank:  (11, 512, 512)   — output projections
-  mlp_up:    (11, 1536, 512)  — MLP fc weights
-  mlp_down:  (11, 512, 1536)  — MLP proj weights
-
-Forward: F.linear(x, bank[layer_idx])
-Optimizer: batched Polar Express on entire bank at once
-
-Owner: TBD
-Est. savings: Part of the ~8ms optimizer savings (combined with Polar Express)
+Forward access: F.linear(x, bank[layer_idx])
 """
+import torch
+from torch import nn
+
+
+def create_banks(
+    n_layers: int,
+    dim: int,
+    n_kv_heads: int,
+    n_heads: int,
+    mlp_mult: int = 3,
+) -> dict[str, nn.Parameter]:
+    """Create contiguous parameter banks for a GQA transformer.
+
+    Returns dict with 4 banks:
+        'qo':       (2*n_layers, dim, dim)       — Q[0:n], Out[n:2n]
+        'kv':       (2*n_layers, kv_dim, dim)     — K[0:n], V[n:2n]
+        'mlp_up':   (n_layers, mlp_dim, dim)      — MLP up projections
+        'mlp_down': (n_layers, dim, mlp_dim)       — MLP down projections
+
+    The caller is responsible for initialization and registering as model parameters.
+    """
+    head_dim = dim // n_heads
+    kv_dim = head_dim * n_kv_heads
+    mlp_dim = dim * mlp_mult
+
+    return {
+        "qo": nn.Parameter(torch.empty(2 * n_layers, dim, dim)),
+        "kv": nn.Parameter(torch.empty(2 * n_layers, kv_dim, dim)),
+        "mlp_up": nn.Parameter(torch.empty(n_layers, mlp_dim, dim)),
+        "mlp_down": nn.Parameter(torch.empty(n_layers, dim, mlp_dim)),
+    }

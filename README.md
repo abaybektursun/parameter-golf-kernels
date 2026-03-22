@@ -2,15 +2,23 @@
 
 Custom H100-tuned kernel library for the [Parameter Golf](https://github.com/openai/parameter-golf) challenge.
 
-**Goal:** Maximize training steps in 600 seconds for the SOTA transformer (PR #315) on 8×H100 SXM. Current: ~7,050 steps at ~85ms/step. **Revised target: ~15,000+ steps at ~32ms/step** — research shows the initial 65ms target was conservative. NanoGPT speedrun trains 124M params at 21-25ms/step on identical hardware; our 26.8M model should target 30-35ms.
+**Goal:** Maximize training steps in 600 seconds for the SOTA transformer (PR #315) on 8×H100 SXM. Current: ~7,050 steps at ~85ms/step. **Revised target: ~15,000+ steps at ~38ms/step** — the original 32ms target assumed custom GEMM kernel savings that [don't exist](docs/GEMM-CONCLUSION.md). NanoGPT speedrun trains 124M params at 21-25ms/step on identical hardware; our 26.8M model should target 35-40ms.
+
+## Timing Rules
+
+**Only the training loop is timed.** Compilation, pre-computation, data preprocessing, model setup — anything before training starts does NOT count toward the 600s budget. Similarly, post-training work (eval, checkpointing, etc.) is also untimed. This means:
+
+- `torch.compile` warmup / JIT / autotuning can take as long as it needs — no penalty
+- PT2 archive generation, FA3 tile search, cuBLAS algorithm tuning — all free
+- Heavy one-time preprocessing (e.g., bigram hash tables, RoPE frequency tables) — free
+
+**Implication:** We can be as aggressive as we want with compile-time optimization. The only thing that matters is wall-clock time inside the training loop.
 
 ## Critical Architectural Constraints
 
 1. **`torch.compile(model, fullgraph=True)`** — The entire forward+backward is compiled. Custom kernels MUST use **`torch.library.triton_op`** (NOT `custom_op` — custom_op makes kernels opaque to Inductor, preventing fusion). `triton_op` lets Inductor trace the Triton AST for macro-kernel fusion.
 
-2. **Compilation warmup is a SILENT KILLER** — `torch.compile` with `max-autotune` can take 3-5 minutes to JIT. In a 600s budget, that's 30% lost. Must use **PT2 archives** for pre-compilation.
-
-3. **`mode='max-autotune'`** forces Inductor to capture the entire step as a **CUDA Graph**, driving CPU launch overhead to exactly zero. Requires no Python control flow in the hot path.
+2. **`mode='max-autotune'`** forces Inductor to capture the entire step as a **CUDA Graph**, driving CPU launch overhead to exactly zero. Requires no Python control flow in the hot path.
 
 ## Target Architecture (PR #315, 1.1248 BPB)
 
@@ -41,27 +49,33 @@ Verified from PR #315's actual `train_gpt.py`. Run config: `NUM_LAYERS=11`.
 
 | Phase | Time | Bottleneck |
 |-------|------|-----------|
-| Forward (BF16 GEMMs + FA3 + elementwise) | ~28ms | cuBLAS dispatch, memory bandwidth |
+| Forward (BF16 GEMMs + FA3 + elementwise) | ~28ms | K=512 pipeline depth limits GEMMs to ~48% peak ([details](docs/GEMM-CONCLUSION.md)) |
 | Backward (2× forward GEMMs + FA3 bwd) | ~42ms | Synchronous DDP, inefficient comm overlap |
 | Optimizer (unbatched NS, 120 tiny launches) | ~10ms | Kernel launch overhead, <1% GPU utilization |
 | Comm + EMA | ~5ms | Synchronous NCCL barriers |
 
-## Projected Optimized Breakdown (~32ms)
+**GEMM reality check:** cuBLAS BF16 is already at the hardware limit for dim=512 shapes. See [GEMM-CONCLUSION.md](docs/GEMM-CONCLUSION.md) — exhaustive testing of CUTLASS, Triton, cuBLASLt, Stream-K, and QKV fusion found 0ms of lossless kernel-level savings. The ~48% roofline efficiency is a pipeline depth limitation (K/BK=8 iterations), not kernel sub-optimality.
+
+## Projected Optimized Breakdown (~38ms)
 
 | Phase | Time | Optimizations Applied |
 |-------|------|-----------------------|
 | Forward | ~10.5ms | **FP8 GEMMs** (2× TFLOPS), fused CE, FA3 autotuning |
-| Backward | ~18ms | TMA/WGMMA for asymmetric shapes, triton_op fusion |
+| Backward | ~24ms | BF16 cuBLAS (at hardware limit), triton_op fusion for elementwise |
 | Optimizer | ~2.5ms | **Parameter Banking** + Batched **Polar Express** |
 | Comm + EMA | ~1ms | **Parallel Muon** async overlap, fused EMA |
+
+Note: Backward GEMMs stay at ~24ms (cuBLAS, no custom kernel wins). The 6ms gap vs the original 32ms target can only be closed by FP8 backward (lossy), increased model dim (architecture change), or better comm overlap.
 
 ---
 
 ## Components (Final Priority Order)
 
-### P0 — K4: FP8 Forward Pass (~12-15ms savings)
+### P0 — K4: FP8 Forward Pass (~11ms savings, requires ~0.002 BPB quality tradeoff)
 
 **THE SINGLE BIGGEST WIN.** H100 does 1,979 TFLOPS in FP8 vs 990 in BF16 — forward GEMMs nearly halve.
+
+**Measured on H100 NVL:** 1.28-1.57× speedup, ~11ms net savings after cast overhead. However, FP8 E4M3 introduces 3.7% mean relative error per GEMM — intrinsic to 3 mantissa bits, no scaling strategy fixes it. **This is NOT lossless.** Viable only if ~0.002 BPB degradation is acceptable.
 
 **Key insight from research:** FP8 training is viable for sub-100M models with <0.002 BPB degradation. The relu² dynamic range concern is solved by **static μnit Scaling** (arXiv:2502.05967) — no dynamic per-tensor scaling needed.
 
@@ -113,13 +127,9 @@ for bank in [q_bank, kv_bank, mlp_bank]:
 
 **Papers: arXiv:2505.16932 (Polar Express), arXiv:2511.07464 (Parallel Muon)**
 
-### P0 — NEW: Pre-Compilation + FA3 Autotuning
+### P1 — FA3 Tile Autotuning
 
-**A. PT2 Archive pre-compilation:**
-`torch.compile` with `max-autotune` takes 3-5 minutes to JIT. In 600s, this kills ~30% of the training budget. Solution: pre-compile to a PT2 archive, load instantly at runtime.
-
-**B. FA3 tile autotuning:**
-Default FA3 tile sizes are suboptimal for seq_len=2048. Using `ct_experimental.autotune_launch` with 64×64 tiles gives ~45% latency reduction in the attention mechanism. Verified from the modded-nanogpt community.
+Default FA3 tile sizes are suboptimal for seq_len=2048. Using `ct_experimental.autotune_launch` with 64×64 tiles gives ~45% latency reduction in the attention mechanism. Verified from the modded-nanogpt community. The autotuning search itself runs before training — untimed, so we can search exhaustively.
 
 ### P1 — K5: Parallel Muon (Async Communication) (~4-5ms savings)
 
@@ -141,12 +151,9 @@ Fuse logit softcap + cross-entropy forward + backward into single Triton kernel.
 
 Eliminates ~200MB intermediate tensor write to HBM.
 
-### P2 — K2: TMA GEMM Tuning (only if profiling shows need)
+### ~~P2 — K2: TMA GEMM Tuning~~ — CLOSED, NO SAVINGS
 
-Only pursue for the (98304, 512, 1536) MLP shapes IF profiling shows cuBLAS < 650 TFLOPS (65% of H100 peak). Options in order:
-1. `torch.cuda.tunable_op` (cuBLAS algorithm selector, zero code)
-2. CUTLASS 3.x with Hopper TMA + WGMMA Ping-Pong persistent kernels
-3. Triton TMA kernels (1.4-2.2× over cuBLAS for tall-skinny shapes, per research)
+Exhaustively tested on H100 NVL. cuBLAS is already optimal for all shapes at dim=512. See [GEMM-CONCLUSION.md](docs/GEMM-CONCLUSION.md) for full results. The only way to improve GEMM efficiency is to increase model dim (768+ gives 10-13% better utilization).
 
 ---
 
@@ -158,8 +165,10 @@ Only pursue for the (98304, 512, 1536) MLP shapes IF profiling shows cuBLAS < 65
 | Standard quintic Newton-Schulz | Poor initial convergence. Replace with Polar Express minimax polynomials. |
 | `torch.stack`/`unstack` in optimizer | Memory allocation kills batching gains. Refactor model to use Parameter Banks. |
 | Separate EMA pass | Fuse EMA multiply-add into the optimizer parameter update kernel. Eliminates 214MB HBM round-trip. |
-| C++ training loop (old K5) | CUDA Graphs via `mode='max-autotune'` eliminates ALL CPU overhead. |
+| C++ training loop (old K5) | CUDA Graphs via `mode='max-autotune'` eliminates ALL CPU overhead. Compilation is untimed anyway. |
 | Explicit elementwise fusion (old K3) | Inductor already fuses these. Only intervene if profiling shows specific failures. |
+| Custom GEMM kernels (CUTLASS/Triton/cuBLASLt) | [Exhaustively tested](docs/GEMM-CONCLUSION.md): cuBLAS is already at hardware limit for dim=512. All "speedups" were H100 memory compression artifacts on synthetic data. |
+| QKV fusion | GQA head count mismatch (8 vs 4) forces non-contiguous splits that cost more than the GEMM savings. Net 3-17% slower. |
 
 ---
 
@@ -202,4 +211,4 @@ SmearGate: ONCE at embedding. U-Net skip: weighted adds between encoder/decoder.
 - Triton >= 3.0
 - CUDA >= 12.4
 - Flash Attention 3 with autotuning support
-- CUTLASS 3.x (optional, for K2)
+- ~~CUTLASS 3.x~~ — not needed, [cuBLAS is already optimal](docs/GEMM-CONCLUSION.md)
